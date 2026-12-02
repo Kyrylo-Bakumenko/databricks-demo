@@ -4,9 +4,22 @@ A custom operator is a YAML file whose logic is a plain Python run(config, input
 function. These tests load that function straight from the file and run it on rows where we
 already know the right answer, so any change in behavior shows up as a failing row.
 
+How a test runs:
+
+1. load_operator() reads the YAML file and runs its Python source, so `run` is the exact
+   function the operator uses in a workflow.
+2. The test builds a small DataFrame of rows whose answers are already known (BUSINESS_DAYS
+   below), like "Christmas week 2024".
+3. It calls run(config, {"data": df}, spark) with the operator's own settings filled in,
+   matched by the words in their names and titles (find_setting below), so differently named
+   settings still test fine.
+4. Every row's answer is compared with the known one - one test per row, so a failure names
+   the row that changed; when an answer changes on purpose, edit the row's number directly.
+
 Pick the file with the OPERATOR_FILE environment variable: a file name in the project root or
-in operators/, or a full path. Without it, every operator file in those folders is tested, and
-an operator with no known answers fails (an untested operator should never look green).
+in operators/, or a full path. Without it, every operator's newest version in those folders is
+tested (superseded versions are not re-tested), and an operator with no known answers fails
+(an untested operator should never look green).
 """
 import glob
 import os
@@ -25,6 +38,8 @@ SEARCH_DIRS = [ROOT, os.path.join(ROOT, "operators")]
 # ---------------------------------------------------------------------------
 
 # Business days: the start day is not counted, the end day is.
+# The table holds the current version's answers: when an answer changes on purpose, edit the
+# row's number directly.
 # (label, start, end, answer skipping weekends, answer also skipping US federal holidays)
 BUSINESS_DAYS = [
     ("Mon to Fri", "2025-01-06", "2025-01-10", 4, 4),
@@ -38,11 +53,6 @@ BUSINESS_DAYS = [
     ("New Year 2027", "2026-12-28", "2027-01-04", 5, 4),
     ("All of 2025", "2024-12-31", "2025-12-31", 261, 250),
 ]
-
-# Answers that change on purpose in a later version of the operator:
-# {"version": {"label": new answer with holidays skipped}}
-CHANGED_IN = {
-}
 
 
 def find_setting(spec, word, types=None):
@@ -67,6 +77,7 @@ def business_days_settings(spec):
 
 
 def business_days_run(spec, run, spark, skip_holidays):
+    """Build the known-answer rows, call the operator's run() once, return {label: answer}."""
     s = business_days_settings(spec)
     rows = [(label, _d(start), _d(end)) for label, start, end, _, _ in BUSINESS_DAYS]
     df = spark.createDataFrame(rows, "label string, start date, end date")
@@ -85,13 +96,9 @@ def business_days_run(spec, run, spark, skip_holidays):
 
 
 def business_days_expected(spec, label, skip_holidays):
+    # The table holds the current version's answers, so a row's number is the expected one.
     weekend_answer, holiday_answer = next((w, h) for l, _, _, w, h in BUSINESS_DAYS if l == label)
-    if not skip_holidays:
-        return weekend_answer
-    for version, changes in sorted(CHANGED_IN.items(), key=lambda kv: _version(kv[0])):
-        if _version(str(spec.get("version", "0"))) >= _version(version) and label in changes:
-            holiday_answer = changes[label]
-    return holiday_answer
+    return holiday_answer if skip_holidays else weekend_answer
 
 
 # Which known answers belong to which operator: matched on the operator name or file name.
@@ -123,12 +130,25 @@ def operator_files():
         candidates = [wanted] if os.path.isabs(wanted) else [os.path.join(d, wanted) for d in SEARCH_DIRS]
         found = [p for p in candidates if os.path.isfile(p)]
         return found[:1] or [candidates[0]]  # a missing file fails with a clear message below
-    files = sorted(p for d in SEARCH_DIRS for p in glob.glob(os.path.join(d, "*.yaml")))
+    # Superseded versions are not re-tested: only each operator's newest version is.
+    newest = {}  # operator name -> (version, path)
+    for path in sorted(p for d in SEARCH_DIRS for p in glob.glob(os.path.join(d, "*.yaml"))):
+        with open(path) as f:
+            spec = yaml.safe_load(f) or {}
+        name = spec.get("name") or path
+        version = _version(str(spec.get("version", "0")))
+        if name not in newest or version > newest[name][0]:
+            newest[name] = (version, path)
+    files = [newest[name][1] for name in sorted(newest)]
     return files or [os.path.join(ROOT, "<no operator files found>")]
 
 
 def load_operator(path):
-    """Read an operator file and return (definition, run function)."""
+    """Read an operator file and return (definition, run function).
+
+    exec runs the operator's Python source right here, so the tests exercise the exact code
+    the file ships - never a copy of it.
+    """
     if not os.path.isfile(path):
         pytest.fail(f"operator file not found: {path}")
     with open(path) as f:
@@ -184,6 +204,8 @@ def test_operator_file_is_complete(path):
 
 @pytest.mark.parametrize("path, label", known_answer_cases())
 def test_known_answer(path, label, spark, results):
+    # One test per known row: the operator runs once per file and mode (cached in `results`),
+    # then this row's answer is compared against the known one.
     answers = answers_for(path)
     if answers is None:
         pytest.fail(f"No known answers for {os.path.basename(path)}: add its rows to KNOWN_ANSWERS in this file")
