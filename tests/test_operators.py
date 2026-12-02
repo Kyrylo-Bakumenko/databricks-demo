@@ -1,46 +1,161 @@
-"""Small tests for custom operators.
+"""Known-answer tests for Lakeflow Designer custom operators.
 
-Each operator is a YAML file whose logic is a plain Python run() function,
-so we load it and run it on a few rows where we already know the answer.
-Set the OPERATOR_FILE environment variable (the run_tests notebook does this)
-to test one specific operator; without it we test every operator we know
-the answers for.
+A custom operator is a YAML file whose logic is a plain Python run(config, inputs, spark)
+function. These tests load that function straight from the file and run it on rows where we
+already know the right answer, so any change in behavior shows up as a failing row.
+
+Pick the file with the OPERATOR_FILE environment variable: a file name in the project root or
+in operators/, or a full path. Without it, every operator file in those folders is tested, and
+an operator with no known answers fails (an untested operator should never look green).
 """
 import glob
 import os
+import re
 from datetime import date
 
 import pytest
 import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# Operator files live either at the project root or in an operators/ folder.
-OPERATOR_DIRS = [ROOT, os.path.join(ROOT, "operators")]
-
-OPERATOR_FILES = sorted(
-    path for d in OPERATOR_DIRS for path in glob.glob(os.path.join(d, "*.yaml"))
-)
+SEARCH_DIRS = [ROOT, os.path.join(ROOT, "operators")]
 
 
-def find_operator_path(file_name):
-    """Return the full path of an operator file, wherever it lives."""
-    for d in OPERATOR_DIRS:
-        candidate = os.path.join(d, file_name)
-        if os.path.exists(candidate):
-            return candidate
-    available = ", ".join(os.path.basename(p) for p in OPERATOR_FILES) or "none found"
-    raise FileNotFoundError(
-        f"{file_name} not found in {OPERATOR_DIRS}. Available operator files: {available}"
-    )
+# ---------------------------------------------------------------------------
+# Known answers
+# ---------------------------------------------------------------------------
+
+# Business days: the start day is not counted, the end day is.
+# (label, start, end, answer skipping weekends, answer also skipping US federal holidays)
+BUSINESS_DAYS = [
+    ("Mon to Fri", "2025-01-06", "2025-01-10", 4, 4),
+    ("Fri to Mon over a weekend", "2025-01-10", "2025-01-13", 1, 1),
+    ("Same day", "2025-03-05", "2025-03-05", 0, 0),
+    ("End before start", "2025-01-10", "2025-01-06", -4, -4),
+    ("Missing end date", "2025-01-06", None, None, None),
+    ("Christmas week 2024", "2024-12-23", "2024-12-27", 4, 3),
+    ("Thanksgiving week 2025", "2025-11-24", "2025-11-28", 4, 3),
+    ("July 4 2026 is a Saturday, observed Friday", "2026-06-29", "2026-07-06", 5, 4),
+    ("New Year 2027", "2026-12-28", "2027-01-04", 5, 4),
+    ("All of 2025", "2024-12-31", "2025-12-31", 261, 250),
+]
+
+# Answers that change on purpose in a later version of the operator:
+# {"version": {"label": new answer with holidays skipped}}
+CHANGED_IN = {
+}
 
 
-def load_operator(file_name):
+def find_setting(spec, word, types=None):
+    """The config key whose name or title mentions `word`, e.g. "start" -> start_date_column."""
+    for key, prop in spec.get("config", {}).get("properties", {}).items():
+        text = f"{key} {prop.get('title', '')}".lower().replace("_", " ")
+        if re.search(rf"\b{word}", text) and (types is None or prop.get("type") in types):
+            return key
+    return None
+
+
+def business_days_settings(spec):
+    settings = {
+        "start": find_setting(spec, "start"),
+        "end": find_setting(spec, "end"),
+        "output": find_setting(spec, "output"),
+        "holidays": find_setting(spec, "holiday", types=("boolean",)),
+    }
+    missing = [k for k in ("start", "end") if not settings[k]]
+    assert not missing, f"could not find the {missing} date setting(s) in the operator config"
+    return settings
+
+
+def business_days_run(spec, run, spark, skip_holidays):
+    s = business_days_settings(spec)
+    rows = [(label, _d(start), _d(end)) for label, start, end, _, _ in BUSINESS_DAYS]
+    df = spark.createDataFrame(rows, "label string, start date, end date")
+    config = {s["start"]: "start", s["end"]: "end"}
+    output = "business_days"
+    if s["output"]:
+        config[s["output"]] = output
+    if s["holidays"]:
+        config[s["holidays"]] = skip_holidays
+    result = run(config, {"data": df}, spark)["data"]
+    if output not in result.columns:  # no output setting: use the one column the operator added
+        added = [c for c in result.columns if c not in df.columns]
+        assert len(added) == 1, f"expected the operator to add one column, it added {added}"
+        output = added[0]
+    return {r["label"]: r[output] for r in result.collect()}
+
+
+def business_days_expected(spec, label, skip_holidays):
+    weekend_answer, holiday_answer = next((w, h) for l, _, _, w, h in BUSINESS_DAYS if l == label)
+    if not skip_holidays:
+        return weekend_answer
+    for version, changes in sorted(CHANGED_IN.items(), key=lambda kv: _version(kv[0])):
+        if _version(str(spec.get("version", "0"))) >= _version(version) and label in changes:
+            holiday_answer = changes[label]
+    return holiday_answer
+
+
+# Which known answers belong to which operator: matched on the operator name or file name.
+KNOWN_ANSWERS = {
+    "business days": {
+        "labels": [row[0] for row in BUSINESS_DAYS],
+        "run": business_days_run,
+        "expected": business_days_expected,
+        "modes": lambda spec: [False, True] if business_days_settings(spec)["holidays"] else [False],
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Loading operator files
+# ---------------------------------------------------------------------------
+
+def _d(text):
+    return date.fromisoformat(text) if text else None
+
+
+def _version(text):
+    return tuple(int(p) for p in text.split(".") if p.isdigit())
+
+
+def operator_files():
+    wanted = os.environ.get("OPERATOR_FILE", "").strip()
+    if wanted:
+        candidates = [wanted] if os.path.isabs(wanted) else [os.path.join(d, wanted) for d in SEARCH_DIRS]
+        found = [p for p in candidates if os.path.isfile(p)]
+        return found[:1] or [candidates[0]]  # a missing file fails with a clear message below
+    files = sorted(p for d in SEARCH_DIRS for p in glob.glob(os.path.join(d, "*.yaml")))
+    return files or [os.path.join(ROOT, "<no operator files found>")]
+
+
+def load_operator(path):
     """Read an operator file and return (definition, run function)."""
-    with open(find_operator_path(file_name)) as f:
+    if not os.path.isfile(path):
+        pytest.fail(f"operator file not found: {path}")
+    with open(path) as f:
         spec = yaml.safe_load(f)
     namespace = {}
     exec(spec["run_function"]["code"], namespace)
     return spec, namespace["run"]
+
+
+def answers_for(path):
+    try:
+        with open(path) as f:
+            spec = yaml.safe_load(f) or {}
+    except OSError:
+        spec = {}
+    text = f"{spec.get('name', '')} {os.path.basename(path)}".lower().replace("-", " ").replace("_", " ")
+    return next((answers for key, answers in KNOWN_ANSWERS.items() if key in text), None)
+
+
+def known_answer_cases():
+    cases = []
+    for path in operator_files():
+        answers = answers_for(path)
+        labels = answers["labels"] if answers else [None]
+        for label in labels:
+            cases.append(pytest.param(path, label, id=f"{os.path.basename(path)} | {label or 'no known answers'}"))
+    return cases
 
 
 @pytest.fixture(scope="session")
@@ -49,107 +164,35 @@ def spark():
     return SparkSession.getActiveSession() or SparkSession.builder.master("local[1]").getOrCreate()
 
 
-# 1. Every operator file is complete: a name, a version, an output and a run() function
-@pytest.mark.parametrize("path", OPERATOR_FILES, ids=os.path.basename)
+@pytest.fixture(scope="session")
+def results():
+    return {}  # one run per (file, holidays on/off), shared by all rows
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("path", operator_files(), ids=os.path.basename)
 def test_operator_file_is_complete(path):
-    spec, run = load_operator(os.path.basename(path))
+    spec, run = load_operator(path)
     assert spec.get("name"), "operator has no name"
     assert spec.get("version"), "operator has no version"
-    assert spec["ports"]["output"], "operator has no output"
+    assert spec.get("ports", {}).get("output"), "operator has no output"
     assert callable(run), "operator logic has no run() function"
 
 
-# 2. The known answers for each operator: the input schema, and for each case
-# the config, a few rows (first the label, then the input values, then the
-# expected result) and the column run() adds. When you add an operator file,
-# add its entry here the same day.
-KNOWN_OPERATORS = {
-    "business-day-counter-v1.0.0.yaml": {
-        "input": "booking string, start date, end date",
-        "cases": [
-            {
-                "config": {"start_date_column": "start", "end_date_column": "end"},
-                "rows": [
-                    ("Mon to Fri", date(2025, 1, 6), date(2025, 1, 10), 5),
-                    ("Fri to Mon, over a weekend", date(2025, 1, 10), date(2025, 1, 13), 2),
-                    ("Same day", date(2025, 1, 6), date(2025, 1, 6), 1),
-                    ("Weekend only", date(2025, 1, 11), date(2025, 1, 12), 0),
-                    ("End before start", date(2025, 1, 10), date(2025, 1, 6), 5),
-                ],
-                "result_column": "business_days_count",
-            },
-            {
-                "config": {
-                    "start_date_column": "start",
-                    "end_date_column": "end",
-                    "exclude_us_holidays": True,
-                },
-                "rows": [
-                    ("Christmas week, holidays excluded", date(2024, 12, 23), date(2024, 12, 27), 4),
-                    ("New Year week, holidays excluded", date(2024, 12, 30), date(2025, 1, 3), 4),
-                ],
-                "result_column": "business_days_count",
-            },
-        ],
-    },
-    "lead-time-bucket-v1.0.0.yaml": {
-        "input": "booking string, created_at date, check_in date",
-        "cases": [
-            {
-                "config": {"start_column": "created_at", "end_column": "check_in"},
-                "rows": [
-                    ("booked 4 days ahead", date(2025, 1, 1), date(2025, 1, 5), "Last minute (0-7 days)"),
-                    ("booked 45 days ahead", date(2025, 1, 1), date(2025, 2, 15), "1-3 months"),
-                    ("booked 5 months ahead", date(2025, 1, 1), date(2025, 6, 1), "3+ months"),
-                ],
-                "result_column": "lead_time_bucket",
-            }
-        ],
-    },
-    "business-days-between-v1.0.0.yaml": {
-        "input": "booking string, start date, end date",
-        "cases": [
-            {
-                "config": {"start_column": "start", "end_column": "end", "holidays": "2024-12-25,2025-01-01"},
-                "rows": [
-                    ("Mon to Fri", date(2025, 1, 6), date(2025, 1, 10), 4),
-                    ("Fri to Mon, over a weekend", date(2025, 1, 10), date(2025, 1, 13), 1),
-                    ("Christmas week", date(2024, 12, 23), date(2024, 12, 27), 3),
-                ],
-                "result_column": "business_days",
-            }
-        ],
-    },
-}
-
-
-def operators_to_test():
-    """The operator named in the OPERATOR_FILE environment variable, or every
-    known operator whose file exists when nobody picked one (plain pytest run)."""
-    picked = os.environ.get("OPERATOR_FILE")
-    if picked:
-        return [picked]
-    return [name for name in KNOWN_OPERATORS if any(
-        os.path.exists(os.path.join(d, name)) for d in OPERATOR_DIRS
-    )]
-
-
-# 3. The operator under test gives the answers we already know
-@pytest.mark.parametrize("file_name", operators_to_test())
-def test_known_answers(spark, file_name):
-    if file_name not in KNOWN_OPERATORS:
-        pytest.skip(
-            f"no known answers for {file_name} yet - add a KNOWN_OPERATORS "
-            "entry for it in tests/test_operators.py"
-        )
-    _, run = load_operator(file_name)
-    known = KNOWN_OPERATORS[file_name]
-    for case in known["cases"]:
-        df = spark.createDataFrame([r[:-1] for r in case["rows"]], known["input"])
-        got = {
-            r["booking"]: r[case["result_column"]]
-            for r in run(case["config"], {"data": df}, spark)["data"].collect()
-        }
-        for row in case["rows"]:
-            label, expected = row[0], row[-1]
-            assert got[label] == expected, f"{label}: expected {expected}, got {got[label]}"
+@pytest.mark.parametrize("path, label", known_answer_cases())
+def test_known_answer(path, label, spark, results):
+    answers = answers_for(path)
+    if answers is None:
+        pytest.fail(f"No known answers for {os.path.basename(path)}: add its rows to KNOWN_ANSWERS in this file")
+    spec, run = load_operator(path)
+    for skip_holidays in answers["modes"](spec):
+        key = (path, skip_holidays)
+        if key not in results:
+            results[key] = answers["run"](spec, run, spark, skip_holidays)
+        got = results[key][label]
+        expected = answers["expected"](spec, label, skip_holidays)
+        mode = "holidays skipped" if skip_holidays else "weekends only"
+        assert got == expected, f"{label} ({mode}): expected {expected}, got {got}"
