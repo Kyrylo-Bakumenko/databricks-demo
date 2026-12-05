@@ -1,0 +1,94 @@
+schema: custom-operator-v0.3.0
+type: python-run-function
+name: Business days calculator
+id: b7d41e3a_9c25_4f08_8e61_3a5f0c92d7b4
+description: Counts the business days between two date columns, skipping Saturdays and Sundays and, when the checkbox is on, US federal holidays (worked out by rule for any year, and moved to Friday or Monday when they fall on a weekend). The start day is not counted and the end day is; reversed dates give a negative count and a missing date gives an empty result.
+config:
+  type: object
+  properties:
+    start_date_column:
+      type: string
+      title: Start date column
+      default: ""
+      x-ui:
+        widget: select
+        optionsSource:
+          type: inputColumns
+          port: data
+    end_date_column:
+      type: string
+      title: End date column
+      default: ""
+      x-ui:
+        widget: select
+        optionsSource:
+          type: inputColumns
+          port: data
+    output_column:
+      type: string
+      title: Output column
+      default: business_days
+    skip_us_holidays:
+      type: boolean
+      title: Skip US federal holidays
+      default: false
+      x-ui:
+        widget: checkbox
+  required:
+    - start_date_column
+    - end_date_column
+ports:
+  input:
+    - name: data
+      title: Input data
+      mime: application/vnd.databricks.dataframe
+  output:
+    - name: data
+      title: With business days
+      mime: application/vnd.databricks.dataframe
+version: 1.0.0
+run_function:
+  type: inline
+  code: |
+    def run(config, inputs, spark):
+        from pyspark.sql import functions as F
+
+        def q(name):
+            return "`" + name.replace("`", "``") + "`"
+
+        def fixed_holiday(x):
+            # New Year's Day, Independence Day, Veterans Day, Christmas, and Juneteenth from 2021
+            md = f"date_format({x}, 'MM-dd')"
+            return f"({md} IN ('01-01', '07-04', '11-11', '12-25') OR ({md} = '06-19' AND year({x}) >= 2021))"
+
+        # US federal holidays, worked out by rule so they hold for any year
+        us_holidays = [
+            fixed_holiday("d"),
+            "dayofweek(d) = 6 AND " + fixed_holiday("date_add(d, 1)"),        # on a Saturday: observed Friday
+            "dayofweek(d) = 2 AND " + fixed_holiday("date_sub(d, 1)"),        # on a Sunday: observed Monday
+            "month(d) = 1 AND dayofweek(d) = 2 AND day(d) BETWEEN 15 AND 21",   # Martin Luther King Jr. Day
+            "month(d) = 2 AND dayofweek(d) = 2 AND day(d) BETWEEN 15 AND 21",   # Presidents' Day
+            "month(d) = 5 AND dayofweek(d) = 2 AND day(d) >= 25",               # Memorial Day
+            "month(d) = 9 AND dayofweek(d) = 2 AND day(d) <= 7",                # Labor Day
+            "month(d) = 10 AND dayofweek(d) = 2 AND day(d) BETWEEN 8 AND 14",   # Columbus Day
+            "month(d) = 11 AND dayofweek(d) = 5 AND day(d) BETWEEN 22 AND 28",  # Thanksgiving
+            "month(d) = 11 AND dayofweek(d) = 6 AND day(d) BETWEEN 22 AND 30",  # Day after Thanksgiving
+        ]
+
+        df = inputs["data"]
+        start = f"to_date({q(config['start_date_column'])})"
+        end = f"to_date({q(config['end_date_column'])})"
+        output = config.get("output_column") or "business_days"
+        skip_holidays = str(config.get("skip_us_holidays", False)).lower() == "true"
+
+        is_business_day = "dayofweek(d) NOT IN (1, 7)"  # 1 = Sunday, 7 = Saturday
+        if skip_holidays:
+            is_business_day += " AND NOT (" + " OR ".join(f"({rule})" for rule in us_holidays) + ")"
+
+        count = (
+            f"CASE WHEN {start} IS NULL OR {end} IS NULL THEN NULL "
+            f"WHEN {end} > {start} THEN size(filter(sequence(date_add({start}, 1), {end}), d -> {is_business_day})) "
+            f"WHEN {end} < {start} THEN -size(filter(sequence(date_add({end}, 1), {start}), d -> {is_business_day})) "
+            "ELSE 0 END"
+        )
+        return {"data": df.withColumn(output, F.expr(count))}
