@@ -13,5 +13,5 @@ Lakeflow Designer custom operators, one YAML file each, and the tests that check
 
 ## Change an answer on purpose
 
-When a new version changes results deliberately, add a line to `CHANGED_IN`, for example
-`"1.1.0": {"Thanksgiving week 2025": 2, "All of 2025": 249},`. Older versions keep their old answers.
+When a new version changes results deliberately, edit the row's number directly in `BUSINESS_DAYS`.
+Superseded versions are not re-tested: only each operator's newest version is.
